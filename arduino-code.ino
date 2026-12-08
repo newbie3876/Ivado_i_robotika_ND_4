@@ -2,281 +2,524 @@
 #include <SPI.h>
 #include <EEPROM.h>
 #include <math.h>
-#include <avr/interrupt.h>
-#include <util/atomic.h>
+#include <string.h>
 
-#define SENSOR_LM35 0
+// PIN configuration:
+const byte PIN_SENSOR = A0;
+const byte PIN_GREEN = 4;
+const byte PIN_RED = 5;
+const byte PIN_BUTTON_MODE = 2;
+const byte PIN_BUTTON_LIMIT = 3;
+const byte PIN_BUZZER = 8;
+const byte PIN_MATRIX_CS = 10;
 
-constexpr uint8_t PIN_CS = 10, PIN_SENSOR = A0;
-constexpr uint8_t PIN_MODE = 2, PIN_THRESHOLD = 3;
-constexpr uint8_t PIN_GREEN = 4, PIN_RED = 5, PIN_BUZZER = 8;
-constexpr uint8_t EEPROM_MAGIC_ADDR = 0, EEPROM_LIMIT_ADDR = 1;
-constexpr uint8_t EEPROM_MAGIC = 0xA7;
-constexpr uint8_t MIN_LIMIT = 20, MAX_LIMIT = 40, STEP_LIMIT = 5;
+// temperatūros nustatymai:
 
-volatile uint32_t ticksMs = 0;
-volatile bool modeEdge = false, limitEdge = false;
+const float LOWER_LIMIT = 15.0;
+int upperLimit = 35;
 
-uint32_t lastModeMs = 0, lastLimitMs = 0;
-uint32_t lastSampleMs = 0, lastScrollMs = 0, lastStatusMs = 0;
-uint8_t limitC = 30, displayMode = 0;
+const byte limits[] = { 10, 15, 20, 25 };
+const byte numberOfLimits = sizeof(limits) / sizeof(limits[0]);
+const float ADC_REFERENCE = 5.00;
 
+/* 
+  BUZZER CONFIGURATION: 
+  0 = Passive buzzer (tone), 
+  1 = Active buzzer (HIGH / LOW)
+*/
+#define BUZZER_ACTIVE 0
+
+// MAX7219 intensity: 0-15
+// Recommended: 1-2
+#define MATRIX_INTENSITY 1
+
+// Matrix refresh interval:
+const unsigned long MATRIX_INTERVAL = 250;
+
+// Temperature measurement interval:
+const unsigned long SENSOR_INTERVAL = 500;
+
+// Serial output interval:
+const unsigned long SERIAL_INTERVAL = 1000;
+
+// Button debounce interval:
+const unsigned long DEBOUNCE_INTERVAL = 35;
+
+// bendrieji kintamieji:
 float temperatureC = NAN;
-bool alarm = false;
-bool buzzerOn = false;
-uint8_t scrollColumn = 0;
+int sensorADC = 0;
+float sensorVoltage = 0;
 
-ISR(TIMER1_COMPA_vect){ 
-  ++ticksMs; 
-}
+bool alarmActive = false;
+bool buzzerState = false;
+bool outputsInitialized = false;
 
-void onModeEdge(){ 
-  modeEdge = true; 
-}
+int displayMode = 0;
 
-void onLimitEdge(){ 
-  limitEdge = true; 
-}
+unsigned long lastSensorTime = 0;
+unsigned long lastDisplayTime = 0;
+unsigned long lastSerialTime = 0;
 
-uint32_t nowMs(){
-  uint32_t t;
+// mygtukų valdymas:
+struct Button {
+  byte pin;
+  byte stableState;
+  byte lastReading;
 
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
-    t = ticksMs; 
+  unsigned long lastChange;
+};
+
+Button modeButton = {
+  PIN_BUTTON_MODE, HIGH, HIGH, 0
+};
+
+Button limitButton = { 
+  PIN_BUTTON_LIMIT, HIGH, HIGH, 0
+};
+
+bool buttonPressed(Button &button, unsigned long now){
+  byte reading = digitalRead(button.pin);
+
+  if (reading != button.lastReading){
+    button.lastChange = now;
+    button.lastReading = reading;
   }
 
-  return t;
+  if (now - button.lastChange >= DEBOUNCE_INTERVAL){
+    if (reading != button.stableState){
+      button.stableState = reading;
+
+      if (button.stableState == LOW){
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
-void setupTimer1(){
-  noInterrupts();
+// 7. EEPROM atmintis:       
+const int EEPROM_MAGIC_ADDRESS = 0;
+const int EEPROM_LIMIT_ADDRESS = 1;
+const byte EEPROM_MAGIC = 0xA7;
 
-  TCCR1A = 0;
-  TCCR1B = 0;
-  TCNT1 = 0;
-  OCR1A = 249;                 // 16 MHz / 64 / (249 + 1) = 1000 Hz
-  TCCR1B = _BV(WGM12) | _BV(CS11) | _BV(CS10);
-  TIMSK1 |= _BV(OCIE1A);
-
-  interrupts();
+void saveLimit() {
+  EEPROM.update(EEPROM_MAGIC_ADDRESS, EEPROM_MAGIC);
+  EEPROM.update(EEPROM_LIMIT_ADDRESS, (byte)upperLimit);
 }
 
-void maxWrite(uint8_t reg, uint8_t value){
+void loadLimit() {
+  if (EEPROM.read(EEPROM_MAGIC_ADDRESS) == EEPROM_MAGIC) {
+    byte savedLimit = EEPROM.read(EEPROM_LIMIT_ADDRESS);
+
+    for (byte i = 0; i < numberOfLimits; i++) {
+      if (savedLimit == limits[i]) {
+        upperLimit = savedLimit;
+        return;
+      }
+    }
+  }
+
+  upperLimit = 35;
+}
+
+// LM35 temperatūros matavimas:
+float readTemperature() {
+  unsigned long total = 0;
+
+  // Average 16 ADC measurements:
+  for (byte i = 0; i < 16; i++){
+    total += analogRead(PIN_SENSOR);
+    delayMicroseconds(500);
+  }
+
+  sensorADC = total / 16;
+  sensorVoltage = sensorADC * (ADC_REFERENCE / 1023.0);
+
+  // Sensor error detection:
+  if (sensorADC <= 1 || sensorADC >= 1022){
+    return NAN;
+  }
+
+  // LM35: 10 mV = 1 degree Celsius
+  return sensorVoltage * 100.0;
+}
+
+// MAX7219 valdymas:
+// Cache of previously transmitted matrix rows:
+byte previousRows[8] = {0};
+bool matrixCacheValid = false;
+
+// Single MAX7219 register write:
+void matrixWrite(byte reg, byte data) {
   SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-  digitalWrite(PIN_CS, LOW);
 
+  digitalWrite(PIN_MATRIX_CS, LOW);
   SPI.transfer(reg);
-  SPI.transfer(value);
-  digitalWrite(PIN_CS, HIGH);
+  SPI.transfer(data);
 
+  digitalWrite(PIN_MATRIX_CS, HIGH);
   SPI.endTransaction();
 }
 
-void matrixBegin(){
-  maxWrite(0x0F, 0);   // Display test off
-  maxWrite(0x0C, 1);   // Wake up
-  maxWrite(0x0B, 7);   // Eight rows
-  maxWrite(0x09, 0);   // No BCD decode
-  maxWrite(0x0A, 4);   // Brightness
+// Initialize MAX7219:
+void matrixBegin() {
+  matrixCacheValid = false;
 
-  for (uint8_t row = 1; row <= 8; ++row){
-    maxWrite(row, 0);
+  matrixWrite(0x0F, 0);  // Display test OFF
+  matrixWrite(0x0C, 1);  // Normal operation
+  matrixWrite(0x0B, 7);  // 8 rows
+  matrixWrite(0x09, 0);  // No decode
+  matrixWrite(0x0A, MATRIX_INTENSITY);
+
+  // išvalo MAX7219 ekraną:
+  for (byte i = 1; i <= 8; i++) {
+    matrixWrite(i, 0);
+    previousRows[i - 1] = 0;
   }
+
+  matrixCacheValid = true;
 }
 
-// 3x5 font: digits, minus, C and blank. Bits 4..0 represent top..bottom.
-const uint8_t font[][3] PROGMEM = {
-  {31,17,31}, {0,31,0}, {29,21,23}, {21,21,31}, {7,4,31},
-  {23,21,29}, {31,21,29}, {1,1,31}, {31,21,31}, {23,21,31},
-  {4,4,4}, {31,17,17}, {0,0,0}
+/* 
+  Optimized matrix update
+  Only changed rows are transmitted.
+  One SPI transaction is used for the entire update. 
+*/
+void matrixWriteRows(byte rows[8]) {
+  bool changesDetected = false;
+
+  for (byte i = 0; i < 8; i++) {
+    if (!matrixCacheValid || rows[i] != previousRows[i]) {
+      changesDetected = true;
+      break;
+    }
+  }
+
+  // No changes - no SPI communication needed:
+  if (!changesDetected){
+    return;
+  }
+
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+
+  for (byte i = 0; i < 8; i++) {
+    if (matrixCacheValid && rows[i] == previousRows[i]) {
+      continue;
+    }
+
+    digitalWrite(PIN_MATRIX_CS, LOW);
+
+    SPI.transfer(i + 1);
+    SPI.transfer(rows[i]);
+
+    digitalWrite(PIN_MATRIX_CS, HIGH);
+    previousRows[i] = rows[i];
+  }
+
+  SPI.endTransaction();
+  matrixCacheValid = true;
+}
+
+// skaičių atvaizdavimas:
+
+const byte font[][3] PROGMEM = {
+  {31,17,31}, // 0
+  {0,31,0},   // 1
+  {29,21,23}, // 2
+  {21,21,31}, // 3
+  {7,4,31},   // 4
+  {23,21,29}, // 5
+  {31,21,29}, // 6
+  {1,1,31},   // 7
+  {31,21,31}, // 8
+  {23,21,31}, // 9
+  {4,4,4},    // -
+  {31,17,17}, // C
+  {0,0,0}     // SPACE
 };
 
-uint8_t glyphIndex(char c){
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c == '-') return 10;
-  if (c == 'C') return 11;
+byte getGlyph(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+
+  if (c == '-') {
+    return 10;
+  }
+
+  if (c == 'C') {
+    return 11;
+  }
 
   return 12;
 }
 
-char message[9] = " 25C ";
-uint8_t messageLength = 5;
 
-void buildMessage(){
-  if (isnan(temperatureC)){
-    strcpy(message, " ERR ");
-    // E/R are unsupported by the compact font: show blanks until sensor recovers.
-    strcpy(message, " --- ");
+// temperatūros išvedimas į ekraną:
+char displayMessage[12] = " 23C ";
+
+int messageLength = 5;
+int scrollPosition = 0;
+
+
+void buildMessage() {
+  char newMessage[12];
+
+  if (isnan(temperatureC)) {
+    strcpy(newMessage, " --- ");
   } else {
-    int v = constrain((int)round(temperatureC), -40, 99);
-    snprintf(message, sizeof(message), " %dC ", v);
+    int value = constrain((int)round(temperatureC), 0, 99);
+    snprintf(newMessage, sizeof(newMessage), " %02dC ", value);
   }
 
-  messageLength = strlen(message);
+  // Reset scrolling only if the message changes:
+  if (strcmp(displayMessage, newMessage) != 0){
+    strcpy(displayMessage, newMessage);
+    messageLength = strlen(displayMessage);
+    scrollPosition = 0;
+  }
 }
 
-// Returns one scrolling column, including a one-column gap per character.
-uint8_t textColumn(uint8_t index){
-  uint8_t charIndex = index / 4;
-  uint8_t within = index % 4;
 
-  if (charIndex >= messageLength || within == 3) return 0;
-  return pgm_read_byte(&font[glyphIndex(message[charIndex])][within]);
+byte getTextColumn(int position) {
+  int character = position / 4;
+  int column = position % 4;
+
+  if (character >= messageLength || column == 3){
+    return 0;
+  }
+
+  byte index = getGlyph(displayMessage[character]);
+  return pgm_read_byte(&font[index][column]);
 }
 
-void updateMatrix(){
-  uint8_t rows[8] = {0};
-  uint8_t cycle = messageLength * 4;
+// MAX7219 vaizdo atnaujinimas:
 
-  for (uint8_t x = 0; x < 8; ++x){
-    uint8_t bits = 0;
+void updateMatrix() {
+  byte rows[8] = {0};
 
-    if (displayMode == 0){
-      bits = textColumn((scrollColumn + x) % cycle);
-    } else {
-      // Alternative mode: thermometer-style bar, height 0..8 for 0..40 C.
-      uint8_t height = isnan(temperatureC) ? 0 : (uint8_t)constrain((int)round(temperatureC * 8.0 / 40.0), 0, 8);
+  if (displayMode == 0) {
+    // SCROLLING TEMPERATURE TEXT:
+    int cycle = messageLength * 4;
 
-      for (uint8_t y = 0; y < height; ++y){
+    for (int x = 0; x < 8; x++) {
+      byte bits = getTextColumn((scrollPosition + x) % cycle);
+
+      for (byte y = 0; y < 5; y++) {
+        if (bits & (1 << (4 - y))) {
+          rows[y + 1] |= (byte)(0x80 >> x);
+        }
+      }
+    }
+
+    scrollPosition++;
+
+    if (scrollPosition >= cycle) {
+      scrollPosition = 0;
+    }
+  } else {
+    // GRAPHICAL TEMPERATURE BAR:
+    if (!isnan(temperatureC)) {
+      int height = constrain(
+        (int)round(
+          (temperatureC - LOWER_LIMIT) /
+          (upperLimit - LOWER_LIMIT) * 8.0
+        ), 
+        0, 8
+      );
+
+      for (int y = 0; y < height; y++) {
         rows[7 - y] = 0xFF;
       }
-
-      break;
-    }
-
-    for (uint8_t y = 0; y < 5; ++y){
-      if (bits & (1 << (4 - y))){
-        rows[y + 1] |= (uint8_t)(0x80 >> x);
-      }
     }
   }
 
-  for (uint8_t r = 0; r < 8; ++r){
-    maxWrite(r + 1, rows[r]);
-  }
-
-  if (displayMode == 0){
-    scrollColumn = (scrollColumn + 1) % cycle;
-  }
+  // Send only changed rows:
+  matrixWriteRows(rows);
 }
 
-float readTemperature(){
-  int adc = analogRead(PIN_SENSOR);
+// LED AND BUZZER CONTROL:
 
-#if SENSOR_LM35
-  // LM35: 10 mV per C, nominal ADC reference 5 V.
-  return (adc * (5.0f / 1023.0f)) * 100.0f;
+void updateOutputs(unsigned long now) {
+  bool newAlarm = isnan(temperatureC) || temperatureC < LOWER_LIMIT || temperatureC >= upperLimit;
+  alarmActive = newAlarm;
+
+
+  // Update LEDs only when their state changes:
+  static bool previousAlarm = false;
+
+  if (!outputsInitialized || alarmActive != previousAlarm) {
+    if (alarmActive) {
+      digitalWrite(PIN_GREEN, LOW);
+      digitalWrite(PIN_RED, HIGH);
+    } else {
+      digitalWrite(PIN_GREEN, HIGH);
+      digitalWrite(PIN_RED, LOW);
+    }
+
+    previousAlarm = alarmActive;
+    outputsInitialized = true;
+  }
+
+  // Buzzer timing: 160 ms ON every 1000 ms
+  bool soundNow = alarmActive && ((now % 1000UL) < 160UL);
+
+  // Change buzzer state only when necessary:
+  if (soundNow != buzzerState) {
+    buzzerState = soundNow;
+
+#if BUZZER_ACTIVE
+    digitalWrite(PIN_BUZZER, buzzerState ? HIGH : LOW);
+
 #else
-  // Wokwi analog NTC: 10k fixed resistor, 10k NTC at 25 C, beta=3950 K.
-  if (adc <= 0 || adc >= 1023) return NAN;
-
-  float resistance = 10000.0f * adc / (1023.0f - adc);
-  float kelvin = 1.0f / (1.0f / 298.15f + log(resistance / 10000.0f) / 3950.0f);
-
-  return kelvin - 273.15f;
-#endif
-}
-
-void saveLimit(){
-  EEPROM.update(EEPROM_MAGIC_ADDR, EEPROM_MAGIC);
-  EEPROM.update(EEPROM_LIMIT_ADDR, limitC);
-}
-
-void setup() {
-  Serial.begin(9600);
-
-  pinMode(PIN_CS, OUTPUT);
-  digitalWrite(PIN_CS, HIGH);
-
-  pinMode(PIN_MODE, INPUT_PULLUP);
-  pinMode(PIN_THRESHOLD, INPUT_PULLUP);
-  pinMode(PIN_GREEN, OUTPUT);
-  pinMode(PIN_RED, OUTPUT);
-  pinMode(PIN_BUZZER, OUTPUT);
-
-  SPI.begin();
-  matrixBegin();
-
-  if (EEPROM.read(EEPROM_MAGIC_ADDR) == EEPROM_MAGIC){
-    uint8_t stored = EEPROM.read(EEPROM_LIMIT_ADDR);
-    if (stored >= MIN_LIMIT && stored <= MAX_LIMIT && (stored - MIN_LIMIT) % STEP_LIMIT == 0){
-      limitC = stored;
-    }
-  }
-
-  setupTimer1();
-
-  attachInterrupt(digitalPinToInterrupt(PIN_MODE), onModeEdge, FALLING);
-  attachInterrupt(digitalPinToInterrupt(PIN_THRESHOLD), onLimitEdge, FALLING);
-
-  temperatureC = readTemperature();
-  buildMessage();
-
-  Serial.println(F("HW4 ready: D2 display mode; D3 alarm limit 20..40 C"));
-  Serial.print(F("Restored limit: ")); 
-  Serial.println(limitC);
-}
-
-void loop() {
-  uint32_t now = nowMs();
-  bool modePending, limitPending;
-
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE){
-    modePending = modeEdge; modeEdge = false;
-    limitPending = limitEdge; limitEdge = false;
-  }
-
-  // Confirm pin is still LOW, and debounce for 180 ms.
-  if (modePending && digitalRead(PIN_MODE) == LOW && now - lastModeMs >= 180){
-    lastModeMs = now;
-    displayMode ^= 1;
-
-    scrollColumn = 0;
-    Serial.println(displayMode ? F("Display: bar") : F("Display: scrolling temperature"));
-  }
-
-  if (limitPending && digitalRead(PIN_THRESHOLD) == LOW && now - lastLimitMs >= 180){
-    lastLimitMs = now;
-    limitC = (limitC >= MAX_LIMIT) ? MIN_LIMIT : limitC + STEP_LIMIT;
-
-    saveLimit(); // Never write EEPROM from an ISR.
-    Serial.print(F("Saved alarm limit: ")); 
-    Serial.println(limitC);
-  }
-
-  if (now - lastSampleMs >= 500){
-    lastSampleMs = now;
-    temperatureC = readTemperature();
-
-    buildMessage();
-    alarm = isnan(temperatureC) || temperatureC >= limitC;
-
-    digitalWrite(PIN_GREEN, alarm ? LOW : HIGH);
-    digitalWrite(PIN_RED, alarm ? HIGH : LOW);
-  }
-  if (now - lastScrollMs >= 120){
-    lastScrollMs = now;
-    updateMatrix();
-  }
-
-  if (now - lastStatusMs >= 1000){
-    lastStatusMs = now;
-
-    Serial.print(F("T=")); Serial.print(temperatureC, 1);
-    Serial.print(F(" C; limit=")); Serial.print(limitC);
-    Serial.print(F(" C; alarm=")); Serial.println(alarm ? F("ON") : F("OFF"));
-  }
-
-  // Audible alarm: brief chirp each second; tone() uses Timer2 on Uno.
-  bool shouldSound = alarm && ((now % 1000UL) < 160UL);
-
-  if (shouldSound != buzzerOn){
-    buzzerOn = shouldSound;
-
-    if (buzzerOn){
+    if (buzzerState) {
       tone(PIN_BUZZER, 1200);
     } else {
       noTone(PIN_BUZZER);
     }
+#endif
+  }
+}
+
+void printSerialStatus() {
+  Serial.print("ADC = ");
+  Serial.print(sensorADC);
+
+  Serial.print(" | U = ");
+  Serial.print(sensorVoltage, 3);
+
+  Serial.print(" V | T = ");
+
+  if (isnan(temperatureC)) {
+    Serial.print("SENSOR ERROR");
+  } else {
+    Serial.print(temperatureC, 1);
+    Serial.print(" C");
+  }
+
+  Serial.print(" | Lower = ");
+  Serial.print(LOWER_LIMIT);
+
+  Serial.print(" C | Upper = ");
+  Serial.print(upperLimit);
+
+  Serial.print(" C | Alarm = ");
+  Serial.println(alarmActive ? "ON" : "OFF" );
+}
+
+void setup() {
+  Serial.begin(9600);
+  analogReference(DEFAULT);
+
+  // Output pins:
+  pinMode(PIN_GREEN, OUTPUT);
+  pinMode(PIN_RED, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  // Button pins:
+  pinMode(PIN_BUTTON_MODE, INPUT_PULLUP);
+  pinMode(PIN_BUTTON_LIMIT, INPUT_PULLUP);
+
+  // MAX7219 SPI pins:
+  pinMode(PIN_MATRIX_CS, OUTPUT);
+  digitalWrite(PIN_MATRIX_CS, HIGH);
+  SPI.begin();
+
+  // Load saved temperature limit: 
+  loadLimit();
+
+  // Initialize matrix:
+  matrixBegin();
+
+  // Initial temperature measurement:
+  temperatureC = readTemperature();
+
+  buildMessage();
+  updateOutputs(millis()); // initializes outputs
+
+  // Serial startup information:
+  Serial.println();
+
+  Serial.print("Lower temperature limit: ");
+  Serial.print(LOWER_LIMIT);
+
+  Serial.println(" C");
+  Serial.print("Upper temperature limit: ");
+
+  Serial.print(upperLimit);
+  Serial.println(" C");
+
+  Serial.print("MAX7219 intensity: ");
+  Serial.println(MATRIX_INTENSITY);
+
+  Serial.println("Matrix normal operation: ON");
+  Serial.println("System started.");
+}
+
+
+void loop() {
+  unsigned long now = millis();
+
+  // matricos atvaizdavimo režimo keitimas:
+  if (buttonPressed(modeButton, now)) {
+    displayMode = !displayMode;
+    scrollPosition = 0;
+    Serial.print("Display mode: ");
+
+    if (displayMode == 0) {
+      Serial.println("Temperature");
+    } else {
+      Serial.println("Temperature bar");
+    }
+  }
+
+
+  // viršutinės temperatūros ribos nustatymas:
+  if (buttonPressed(limitButton, now)) {
+    int currentIndex = 0;
+
+    for (byte i = 0; i < numberOfLimits; i++) {
+      if (limits[i] == upperLimit) {
+        currentIndex = i;
+        break;
+      }
+    }
+
+    currentIndex++;
+
+    if (currentIndex >= numberOfLimits) {
+      currentIndex = 0;
+    }
+
+    upperLimit = limits[currentIndex];
+    saveLimit(); // saves new limit in EEPROM
+
+    // iš karto atnaujina LED lemputes ir buzzer'į:
+    updateOutputs(now);
+    Serial.print("New upper limit: ");
+    Serial.print(upperLimit);
+    Serial.println(" C");
+  }
+
+  // temperatūros matavimas kas 500 ms:
+  if (now - lastSensorTime >= SENSOR_INTERVAL) {
+    lastSensorTime = now;
+    temperatureC = readTemperature();
+    buildMessage();
+  }
+
+  // MAX7219 atjaujinimas kas 250 ms:
+  if (now - lastDisplayTime >= MATRIX_INTERVAL) {
+    lastDisplayTime = now;
+    updateMatrix();
+  }
+
+  updateOutputs(now);
+
+  // 'serial monitor' atnaujinimas kas 1000 ms:
+  if (now - lastSerialTime >= SERIAL_INTERVAL) {
+    lastSerialTime = now;
+    printSerialStatus();
   }
 }
